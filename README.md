@@ -111,6 +111,7 @@ at once.
 | Transform | Up Axis | Y | Up axis used for the conversion |
 | Geometry | Import Normals | On | Apply the file's per-vertex normals |
 | Geometry | Import UVs | On | Apply the file's UV coordinates |
+| Geometry | Match DirectX Importer | On | Reflect the model exactly like the DirectX `.x` importer does, so the same asset faces the same way with the same left/right. Export undoes it automatically |
 | Geometry | Split Sub-Meshes | On | Split the xcache's internal multi-mesh structure into separate Blender objects |
 | Geometry | Weld Duplicate Vertices | On | Weld coincident verts so bone-deformation boundaries don't separate when animated |
 | Geometry | Infer Sharp Edges | On | Derive sharp edges from the imported normals |
@@ -121,6 +122,7 @@ at once.
 | Rig | Import Weights | On | Apply skin weights as vertex groups |
 | Rig | Import Animation | On | Build an animation action from the file's keyframes |
 | Rig | Rest Pose Source | Bind Pose | Where bone rest poses come from (see below) |
+| Rig | Rest From Animation Frame 1 | On | Like the `.x` importer, unskinned bones (root, hips, ...) get their rest pose from animation frame 1. The mesh and every animated pose are unchanged; export restores the bind pose |
 | Rig | Animation FPS | 0.0 | Playback rate; `0` lets the importer infer it from the file |
 | Rig | Set Scene Frame Range | On | Set the scene's start/end frames to match the animation |
 

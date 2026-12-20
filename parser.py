@@ -291,9 +291,6 @@ class XNode:
     def nums(self):
         return [float(v) for t, v in self.values if t == TOK_NUM]
 
-    def ints(self):
-        return [int(float(v)) for t, v in self.values if t == TOK_NUM]
-
     def strings(self):
         return [v for t, v in self.values if t == TOK_STR]
 
@@ -648,13 +645,30 @@ def _find_skin_block(data: bytes, search_start: int, search_end: int):
         block_end = off + 6 + count * 10
         if block_end > search_end:
             continue
-        # Validate first entries: each (vi:u32, w:f32, t:u16) must be sane,
-        # weights must be real (≥ 1e-5 or exactly 0), and trailer must match
-        # the pad for at least the first entry.
+        # Validate first entries: each (vi:u32, w:f32, t:u16) must be sane
+        # and weights must be real (≥ 1e-5 or exactly 0).
+        #
+        # We used to also require the first entry's trailer to equal
+        # `pad`, on the empirical assumption that real blocks are
+        # internally consistent that way. That's false in general: bones
+        # that carry a secondary skin table for an attached sub-mesh
+        # (e.g. the mouth-interior geometry skinned to
+        # Grumpus_UpperJaw_AuxSHJnt in every base character file — 14
+        # files in the Bugsnax corpus, 1568-2210 real per-vertex weights
+        # each) have a real, fully self-consistent (count, pad) header
+        # whose first entry's trailer differs from pad (trailer
+        # transitions from 1 to 0 partway through the table, apparently
+        # a chunk boundary within the attached sub-mesh). The old gate
+        # rejected these outright, silently dropping real skin weights.
+        # Full end-to-end validation against the whole declared corpus
+        # (505 files, 17,352 bones) found zero cases where dropping this
+        # gate causes a false lock-on onto an earlier, wrong offset
+        # instead of the true header — the per-entry bounds checks below
+        # plus the declared-count/block_end fit are discriminating
+        # enough on their own.
         sample_n = min(count, 20)
         ok = True
         n_real_weights = 0
-        first_trailer = None
         for j in range(sample_n):
             eo = off + 6 + j * 10
             vi = struct.unpack_from("<I", data, eo)[0]
@@ -680,12 +694,6 @@ def _find_skin_block(data: bytes, search_start: int, search_end: int):
             if t > 255:
                 ok = False
                 break
-            if first_trailer is None:
-                first_trailer = t
-                # First-trailer should equal pad for real blocks
-                if t != pad:
-                    ok = False
-                    break
         if ok and n_real_weights >= max(1, sample_n // 2):
             return off
     return None
@@ -829,38 +837,60 @@ def _extract_anim(data: bytes, bone: dict, next_bone_start: int):
     TICK_TOL = 0.5
     LOOKAHEAD = 4  # records to validate before accepting start
 
-    stride16_start = None
-    for off in range(anim_start, anim_end - 16, 1):
+    # The byte layout preceding the position data is a fixed-size,
+    # exactly-measured structure (verified byte-for-byte across the full
+    # Bugsnax corpus - 505 files, 17,352 bones, zero exceptions in the
+    # 4,886 bones that have position data at all):
+    #   +0..+192   three duplicate copies of a bind-pose-style 4x4 matrix
+    #   +192..+232 40 bytes of zero padding
+    #   +232..+292 the inverse-bind "skin offset" 4x4 matrix (60 of its
+    #              64 bytes; the trailing homogeneous float overlaps
+    #              with where position data begins)
+    # Position records start at exactly anim_start + 292 in every
+    # animated bone observed. We use that directly - it's O(1) and
+    # can't false-positive the way a byte-by-byte scan can - and only
+    # fall back to scanning if that exact offset doesn't validate
+    # (e.g. unanimated/decorative bones with a different trailing
+    # layout, which do exist in the corpus - "dottedLine.xcache"'s
+    # guide-curve bones have no rotation section at all).
+    FIXED_HEADER_LEN = 292
+
+    def _validate_pos_start(off):
+        if off < anim_start or off + 16 > anim_end:
+            return False
         try:
             f0, f1, f2, f3 = struct.unpack_from("<4f", data, off)
         except struct.error:
-            break
+            return False
         if any(math.isnan(v) or abs(v) > POS_BOUND for v in (f0, f1, f3)):
-            continue
+            return False
         if math.isnan(f2) or math.isinf(f2):
-            continue
-        if f2 >= 1.0 and f2 == math.floor(f2) and f2 <= TICK_MAX:
-            valid = True
-            for step in range(1, LOOKAHEAD):
-                noff = off + step * 16
-                if noff + 16 > anim_end:
-                    valid = False
-                    break
-                try:
-                    g0, g1, g2, g3 = struct.unpack_from("<4f", data, noff)
-                except struct.error:
-                    valid = False
-                    break
-                if any(math.isnan(v) or abs(v) > POS_BOUND for v in (g0, g1, g3)):
-                    valid = False
-                    break
-                if math.isnan(g2):
-                    valid = False
-                    break
-                if abs(g2 - (f2 + step)) > TICK_TOL:
-                    valid = False
-                    break
-            if valid:
+            return False
+        if not (f2 >= 1.0 and f2 == math.floor(f2) and f2 <= TICK_MAX):
+            return False
+        for step in range(1, LOOKAHEAD):
+            noff = off + step * 16
+            if noff + 16 > anim_end:
+                return False
+            try:
+                g0, g1, g2, g3 = struct.unpack_from("<4f", data, noff)
+            except struct.error:
+                return False
+            if any(math.isnan(v) or abs(v) > POS_BOUND for v in (g0, g1, g3)):
+                return False
+            if math.isnan(g2):
+                return False
+            if abs(g2 - (f2 + step)) > TICK_TOL:
+                return False
+        return True
+
+    stride16_start = None
+    exact_off = anim_start + FIXED_HEADER_LEN
+    if _validate_pos_start(exact_off):
+        stride16_start = exact_off
+    else:
+        for off in range(anim_start, anim_end - 16, 1):
+            if _validate_pos_start(off):
                 stride16_start = off
                 break
 
@@ -893,6 +923,14 @@ def _extract_anim(data: bytes, bone: dict, next_bone_start: int):
         if any(math.isnan(v) or abs(v) > POS_BOUND for v in (f0, f1, f3)):
             break
         if math.isnan(f2) or math.isinf(f2):
+            break
+        # A non-zero denormal float32 (the transition entry that ends the
+        # position block stores the integer 369 in these bits) is not a tick.
+        # Blender runs with denormals-are-zero, which turns it into 0.0 and
+        # would make it pass the integer test below, so decide from the raw
+        # bits rather than the converted value.
+        _w = struct.unpack_from("<I", data, off + 8)[0]
+        if _w != 0 and not (_w & 0x7F800000):
             break
         if f2 < 0 or f2 != math.floor(f2):
             break

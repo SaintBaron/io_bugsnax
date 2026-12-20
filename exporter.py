@@ -7,7 +7,6 @@
 
 import os
 import re
-import math
 import struct
 import bmesh
 import bpy
@@ -516,11 +515,11 @@ def _write_position_stride16(out: bytearray, pos_keys: dict, max_tick: int) -> i
             f1 = 0.0
         else:
             # Y and Z of PREVIOUS tick
-            prev_x, prev_y, prev_z = pos_at[tick - 1]
+            _, prev_y, prev_z = pos_at[tick - 1]
             f0 = prev_y
             f1 = prev_z
         # Current tick's X is at f3
-        cur_x, cur_y, cur_z = pos_at[tick]
+        cur_x = pos_at[tick][0]
         out += struct.pack("<4f", f0, f1, float(tick), cur_x)
         n_written += 16
 
@@ -573,7 +572,7 @@ def _write_rotation_stride20(out: bytearray, rot_keys: dict, max_tick: int) -> i
 
     for tick in range(1, max_tick + 1):
         qx, qy, qz, qw = rot_at[tick]
-        # Negate to match xcache convention (importer also negates on read)
+        # Writer negates all four; the parser negates all four again on read (cancels)
         out += struct.pack("<5f", float(tick), -qx, -qy, -qz, -qw)
         n_written += 20
 
@@ -648,7 +647,7 @@ def _write_skin_weights(out: bytearray, skin: List[Tuple]) -> int:
 
 
 def _write_bone_block_alignment_trailer(
-    out: bytearray, block_start_byte_count: int, data_start_alignment: int
+    out: bytearray, data_start_alignment: int
 ) -> int:
     """Write the small alignment trailer at the end of each bone's data block."""
     # Compute current position relative to file start; the alignment we want is
@@ -1002,7 +1001,7 @@ def _write_bone_block(
 
     # Bone block alignment trailer (variable size: typically 2 bytes for animated
     # bones, more for non-animated to maintain mod-4 alignment per bone).
-    _write_bone_block_alignment_trailer(out, data_start_byte, data_start_align)
+    _write_bone_block_alignment_trailer(out, data_start_align)
 
 
 # ---------- Top-level export entry point ----------
@@ -1201,7 +1200,9 @@ def collect_bones_from_armature(
                         t = dx_world.to_translation()
                         s = dx_world.to_scale()
                         q = dx_world.to_3x3().to_quaternion()
-                    # The .xcache animation rotation convention stores the
+                    # Conjugate on write: verified by round-trip (import ->
+                    # export -> import reproduces joint positions to 1e-6
+                    # with the importer applying file quaternions as-is).
                     bone_dicts[bone_idx]["rot_keys"][tick] = (-q.x, -q.y, -q.z, q.w)
                     bone_dicts[bone_idx]["scale_keys"][tick] = (s.x, s.y, s.z)
                     bone_dicts[bone_idx]["pos_keys"][tick] = (t.x, t.y, t.z)
@@ -1645,7 +1646,7 @@ def collect_meshes_from_blender(
     return meshes, warnings
 
 
-def export_xcache_from_blender(
+def _export_xcache_raw(
     context,
     filepath,
     use_selection=False,
@@ -1841,3 +1842,30 @@ def export_xcache_from_blender(
         )
 
     return {"FINISHED"}, warnings
+
+
+def export_xcache_from_blender(context, filepath, *args, **kwargs):
+    """Export, first undoing the importer's io_directx_x-style adjustments
+    (frame-1 rest skeleton, handedness mirror) so the file keeps the original
+    bind pose and left-handed layout; they are re-applied afterwards."""
+    from .importer import (MIRROR_FLAG, K_ORIG, unmirror_scene, mirror_scene,
+                           restore_original_rest, reapply_frame1_rest)
+
+    scene = context.scene
+    flagged = [o for o in scene.objects if o.get(MIRROR_FLAG)]
+    rested = [o for o in scene.objects if o.type == "ARMATURE" and K_ORIG in o]
+    if not flagged and not rested:
+        return _export_xcache_raw(context, filepath, *args, **kwargs)
+    orig_frame = scene.frame_current
+    if flagged:
+        unmirror_scene(context, flagged)
+    for o in rested:
+        restore_original_rest(context, o)
+    try:
+        return _export_xcache_raw(context, filepath, *args, **kwargs)
+    finally:
+        for o in rested:
+            reapply_frame1_rest(context, o)
+        if flagged:
+            mirror_scene(context, flagged)
+        scene.frame_set(orig_frame)

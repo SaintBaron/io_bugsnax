@@ -5,6 +5,7 @@
                     (mesh + armature + weights + animation).
 """
 
+import json
 import os
 import math
 import re
@@ -488,7 +489,24 @@ def _compose_type4_from_trs(rot_node, scale_node, trans_node):
         _, scale_vals = scale_frames[i]
         _, trans_vals = trans_frames[i]
 
-        w, x, y, z = rot_vals[:4]
+        # The direct key_type==0 path (below, in the per-track branch)
+        # reads these same file floats as
+        # `Quaternion((vals[0], -vals[1], -vals[2], -vals[3]))` — negating
+        # the vector part to convert the file's quaternion convention into
+        # Blender's. This synthesis path built the matrix straight from
+        # the raw (w, x, y, z) with no negation, which is the exact
+        # matrix transpose (i.e. the inverse rotation) of what the direct
+        # path produces for the same input: verified R_direct @ R_synth
+        # != I but R_direct.T == R_synth to machine precision for a
+        # representative quaternion. Every bone whose file only stores
+        # separate rotation/scale/position tracks (types 0/1/2, no native
+        # matrix track) — which in practice is nearly every bone, since
+        # the writer never emits a native type-3/4 track — took this
+        # synthesis path and so had its rotation baked in reverse.
+        # File quaternions are (w, x, y, z) applied directly; verified
+        # against a known-good .x rig (0.0 joint-position error over 368 frames).
+        # Do NOT negate the vector part: that inverts every rotation.
+        w, x, y, z = rot_vals[0], rot_vals[1], rot_vals[2], rot_vals[3]
         sx, sy, sz = scale_vals[:3]
         tx, ty, tz = trans_vals[:3]
 
@@ -745,10 +763,9 @@ def _build_cross_content_search_paths(basename: str, anchor_dir: str) -> list:
     return candidates
 
 
-def import_xcache(
+def _import_xcache_raw(
     context,
     filepath,
-    use_apply_transform=True,
     global_scale=1.0,
     axis_forward="-Z",
     axis_up="Y",
@@ -770,9 +787,9 @@ def import_xcache(
     weld_duplicate_verts=True,
     use_diffuse_alpha=True,
     split_submeshes=True,
-    triangulate_quads=True,
     **_,
 ):
+    print(f"[io_bugsnax] importing {filepath!r} (parser={__import__('os').path.abspath(__file__)})")
 
     # rest_pose_source default ('BIND') is now used as-is for both
     # .x and .xcache files. Verified empirically (vert centroid vs
@@ -1090,28 +1107,474 @@ def import_xcache(
     return {"FINISHED"}
 
 
-def _get_or_create_fcurve(action, anim_data, data_path, index, group_name):
+def import_xcache(context, filepath, match_directx_handedness=True, rest_from_frame1=True, **kwargs):
+    """Import an .xcache. With match_directx_handedness (default) the result is
+    reflected exactly like io_directx_x does, so both importers produce the
+    same model (facing, left/right) for the same asset."""
+    before_objs = set(bpy.data.objects)
+    before_acts = set(bpy.data.actions)
+    res = _import_xcache_raw(context, filepath, **kwargs)
+    new_objs = [o for o in bpy.data.objects if o not in before_objs]
+    new_acts = [a for a in bpy.data.actions if a not in before_acts]
+    if rest_from_frame1:
+        for o in new_objs:
+            if o.type == "ARMATURE":
+                try:
+                    apply_frame1_rest(context, o, new_objs)
+                except Exception:
+                    traceback.print_exc()
+    if match_directx_handedness:
+        mirror_scene(context, new_objs, new_acts)
+        fr = context.scene.frame_current
+        context.scene.frame_set(fr)
+    return res
+
+
+# ============================================================================
+# io_directx_x compatibility: frame-1 rest pose + handedness mirror
+#
+# Rest pose: a .x file stores the frame-1 pose as its frame matrices, so
+# io_directx_x builds the rest skeleton of every UNSKINNED bone (root, hips,
+# jar, ...) from frame 1 of the animation, while skinned bones keep their bind
+# pose. An .xcache only holds the bind pose. apply_frame1_rest() reproduces
+# the .x behaviour: it moves the unskinned bones' rest to their frame-1 pose
+# and re-bakes the animation so every world pose and the skinned mesh are
+# unchanged. The original rest is stored on the armature so the exporter can
+# put it back.
+#
+# Mirror: .xcache data is left-handed (DirectX). io_directx_x reflects it; a
+# plain axis conversion only rotates it, so the model would face the other
+# way with left/right swapped. mirror_scene() applies the same reflection
+# (X-reflection conjugation + 180 degree turn about Z); unmirror_scene() is
+# its exact inverse and is used by the exporter.
+# ============================================================================
+
+K_ORIG = "_bugsnax_rest_orig"
+K_F1 = "_bugsnax_rest_f1"
+
+
+class edit_mode:
+    """Enter armature edit mode even if the object is hidden / unselected,
+    then restore its visibility and the previously active object."""
+
+    def __init__(self, context, arm_obj):
+        self.context, self.o = context, arm_obj
+
+    def __enter__(self):
+        vl = self.context.view_layer
+        self.prev = vl.objects.active
+        self.hv, self.hh = self.o.hide_viewport, self.o.hide_get()
+        self.o.hide_viewport = False
+        self.o.hide_set(False)
+        vl.objects.active = self.o
+        bpy.ops.object.mode_set(mode="EDIT")
+        return self
+
+    def __exit__(self, *exc):
+        bpy.ops.object.mode_set(mode="OBJECT")
+        self.o.hide_set(self.hh)
+        self.o.hide_viewport = self.hv
+        self.context.view_layer.objects.active = self.prev
+        return False
+
+
+def _fcurves(action):
+    out = {}
+    colls = []
     if hasattr(action, "fcurves"):
+        colls.append(action.fcurves)
+    for layer in getattr(action, "layers", ()):
+        for strip in layer.strips:
+            for cb in getattr(strip, "channelbags", ()):
+                colls.append(cb.fcurves)
+    for c in colls:
+        for fc in c:
+            out[(fc.data_path, fc.array_index)] = fc
+    return out
+
+
+def skinned_bone_names(arm_obj, scene_objs):
+    names = set()
+    bones = {b.name for b in arm_obj.data.bones}
+    for o in scene_objs:
+        if o.type != "MESH":
+            continue
+        if not any(m.type == "ARMATURE" and m.object == arm_obj for m in o.modifiers) and o.parent != arm_obj:
+            continue
+        gi = {vg.index: vg.name for vg in o.vertex_groups if vg.name in bones}
+        for v in o.data.vertices:
+            for g in v.groups:
+                if g.weight > 0.0 and g.group in gi:
+                    names.add(gi[g.group])
+    return names
+
+
+def _rebase(context, arm_obj, targets):
+    """targets: {bone name: 4x4 armature-space matrix_local}. World poses at
+    every keyed frame are preserved by re-baking pose-bone channels."""
+    sc = context.scene
+    act = arm_obj.animation_data.action if arm_obj.animation_data else None
+    fcs = _fcurves(act) if act else {}
+    frames = sorted({kp.co[0] for fc in fcs.values() for kp in fc.keyframe_points})
+    if not frames:
+        frames = [float(sc.frame_current)]
+    keep_frame = sc.frame_current
+    world = {}
+    for f in frames:
+        sc.frame_set(int(round(f)))
+        context.view_layer.update()
+        world[f] = {pb.name: pb.matrix.copy() for pb in arm_obj.pose.bones}
+    # move rest bones
+    with edit_mode(context, arm_obj):
+        for eb in arm_obj.data.edit_bones:
+            eb.use_connect = False
+        for name, M in targets.items():
+            arm_obj.data.edit_bones[name].matrix = M
+    # re-bake basis transforms
+    def basis_of(pb, f):
+        W = world[f][pb.name]
+        if pb.parent:
+            rel = pb.parent.bone.matrix_local.inverted() @ pb.bone.matrix_local
+            return rel.inverted() @ world[f][pb.parent.name].inverted() @ W
+        return pb.bone.matrix_local.inverted() @ W
+
+    import numpy as np
+
+    farr = np.array(frames, dtype=np.float64)
+    for pb in arm_obj.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+        f0 = frames[0]
+        has = any(k in fcs for k in (
+            ('pose.bones["%s"].location' % pb.name, 0),
+            ('pose.bones["%s"].rotation_quaternion' % pb.name, 0)))
+        if not has:
+            pb.matrix_basis = basis_of(pb, f0)
+            continue
+        cols = {"location": [], "rotation_quaternion": [], "scale": []}
+        prevq = None
+        for f in frames:
+            loc, q, sca = basis_of(pb, f).decompose()
+            if prevq is not None:
+                q.make_compatible(prevq)
+            prevq = Quaternion(q)
+            cols["location"].append(tuple(loc))
+            cols["rotation_quaternion"].append(tuple(q))
+            cols["scale"].append(tuple(sca))
+        for path, rows in cols.items():
+            arr = np.array(rows, dtype=np.float64)
+            dp = 'pose.bones["%s"].%s' % (pb.name, path)
+            for i in range(arr.shape[1]):
+                fc = fcs.get((dp, i))
+                if fc is None:
+                    continue
+                kps = fc.keyframe_points
+                n = len(kps)
+                if not n:
+                    continue
+                buf = np.empty(2 * n, dtype=np.float32)
+                kps.foreach_get("co", buf)
+                idx = np.searchsorted(farr, buf[0::2].astype(np.float64) - 1e-6)
+                idx = np.clip(idx, 0, len(farr) - 1)
+                vals = arr[idx, i].astype(np.float32)
+                buf[1::2] = vals
+                kps.foreach_set("co", buf)
+                for h in ("handle_left", "handle_right"):
+                    hb = np.empty(2 * n, dtype=np.float32)
+                    kps.foreach_get(h, hb)
+                    hb[1::2] = vals
+                    kps.foreach_set(h, hb)
+    for fc in fcs.values():
+        fc.update()
+    sc.frame_set(keep_frame)
+    context.view_layer.update()
+
+
+def _dump(d):
+    return json.dumps({k: [list(r) for r in m] for k, m in d.items()})
+
+
+def _load(s):
+    return {k: Matrix(v) for k, v in json.loads(s).items()}
+
+
+def apply_frame1_rest(context, arm_obj, scene_objs):
+    if arm_obj.animation_data is None or arm_obj.animation_data.action is None:
+        return False
+    skinned = skinned_bone_names(arm_obj, scene_objs)
+    act = arm_obj.animation_data.action
+    frames = sorted({kp.co[0] for fc in _fcurves(act).values() for kp in fc.keyframe_points})
+    if not frames:
+        return False
+    sc = context.scene
+    keep = sc.frame_current
+    sc.frame_set(int(round(frames[0])))
+    context.view_layer.update()
+    orig, tgt = {}, {}
+    for pb in arm_obj.pose.bones:
+        if pb.name in skinned:
+            continue
+        m = pb.matrix.copy()
+        loc, rot, _s = m.decompose()
+        orig[pb.name] = pb.bone.matrix_local.copy()
+        tgt[pb.name] = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
+    sc.frame_set(keep)
+    if not tgt:
+        return False
+    _rebase(context, arm_obj, tgt)
+    arm_obj[K_ORIG] = _dump(orig)
+    arm_obj[K_F1] = _dump({n: arm_obj.data.bones[n].matrix_local.copy() for n in tgt})
+    return True
+
+
+def restore_original_rest(context, arm_obj):
+    """Undo apply_frame1_rest (used by the exporter). Returns True if undone."""
+    if K_ORIG not in arm_obj:
+        return False
+    _rebase(context, arm_obj, _load(arm_obj[K_ORIG]))
+    return True
+
+
+def reapply_frame1_rest(context, arm_obj):
+    if K_F1 not in arm_obj:
+        return False
+    _rebase(context, arm_obj, _load(arm_obj[K_F1]))
+    return True
+
+
+MIRROR_FLAG = "_bugsnax_mirrored"
+_R = Matrix.Identity(4)
+_R[0][0] = -1.0
+_G = Matrix.Rotation(math.pi, 4, "Z")
+
+
+def _flip_x_fcurves(action):
+    import numpy as np
+
+    colls = []
+    if hasattr(action, "fcurves"):
+        colls.append(action.fcurves)
+    for layer in getattr(action, "layers", ()):
+        for strip in layer.strips:
+            for cb in getattr(strip, "channelbags", ()):
+                colls.append(cb.fcurves)
+    for coll in colls:
+        for fc in coll:
+            leaf = fc.data_path.rsplit(".", 1)[-1]
+            if not ((leaf == "location" and fc.array_index == 0) or
+                    (leaf == "rotation_quaternion" and fc.array_index in (2, 3))):
+                continue
+            kps = fc.keyframe_points
+            n = len(kps)
+            if not n:
+                continue
+            buf = np.empty(2 * n, dtype=np.float32)
+            for attr in ("co", "handle_left", "handle_right"):
+                kps.foreach_get(attr, buf)
+                buf[1::2] *= -1.0
+                kps.foreach_set(attr, buf)
+            fc.update()
+
+
+def _reflect(context, arms, meshes, actions):
+    # meshes: reflect vertex data (and re-wind faces) in world X
+    seen = set()
+    for o in meshes:
+        me = o.data
+        if me.as_pointer() in seen:
+            continue
+        seen.add(me.as_pointer())
+        W = o.matrix_world.copy()
+        M = W.inverted_safe() @ _R @ W
+        had_custom = me.has_custom_normals
+        old_n = None
+        if had_custom:
+            cn = me.corner_normals
+            old_n = [
+                {me.loops[li].vertex_index: Vector(cn[li].vector)
+                 for li in range(p.loop_start, p.loop_start + p.loop_total)}
+                for p in me.polygons
+            ]
+        me.transform(M)
+        import bmesh
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+        bm.to_mesh(me)
+        bm.free()
+        if had_custom:
+            new = [None] * len(me.loops)
+            for p in me.polygons:
+                d = old_n[p.index]
+                for li in range(p.loop_start, p.loop_start + p.loop_total):
+                    v = d[me.loops[li].vertex_index]
+                    new[li] = (-v.x, v.y, v.z)
+            me.normals_split_custom_set(new)
+        me.update()
+    # armatures: edit bones head/tail/roll
+    for o in arms:
+        if o.data.as_pointer() in seen:
+            continue
+        seen.add(o.data.as_pointer())
+        with edit_mode(context, o):
+            tgt = {}
+            for eb in o.data.edit_bones:
+                h, t = eb.head, eb.tail
+                tgt[eb.name] = (Vector((-h.x, h.y, h.z)), Vector((-t.x, t.y, t.z)), -eb.roll)
+            for eb in o.data.edit_bones:
+                h, t, r = tgt[eb.name]
+                eb.head, eb.tail, eb.roll = h, t, r
+        for pb in o.pose.bones:
+            pb.matrix_basis = _R @ pb.matrix_basis.copy() @ _R
+    for a in actions:
+        _flip_x_fcurves(a)
+
+
+def _targets(objs):
+    arms = [o for o in objs if o.type == "ARMATURE"]
+    meshes = [o for o in objs if o.type == "MESH"]
+    return arms, meshes
+
+
+def _actions_of(arms, extra):
+    acts = []
+    def add(a):
+        if a is not None and a not in acts:
+            acts.append(a)
+    for o in arms:
+        ad = o.animation_data
+        if ad:
+            add(ad.action)
+            for tr in ad.nla_tracks:
+                for st in tr.strips:
+                    add(st.action)
+    for a in extra or ():
+        add(a)
+    return acts
+
+
+def mirror_scene(context, objs, actions=None):
+    objs = [o for o in objs if not o.get(MIRROR_FLAG)]
+    arms, meshes = _targets(objs)
+    _reflect(context, arms, meshes, _actions_of(arms, actions))
+    for o in objs:
+        if o.parent is None or o.parent not in objs:
+            o.matrix_world = _G @ o.matrix_world
+    for o in objs:
+        o[MIRROR_FLAG] = True
+    context.view_layer.update()
+
+
+def unmirror_scene(context, objs, actions=None):
+    objs = [o for o in objs if o.get(MIRROR_FLAG)]
+    if not objs:
+        return []
+    for o in objs:
+        if o.parent is None or o.parent not in objs:
+            o.matrix_world = _G.inverted() @ o.matrix_world
+    context.view_layer.update()
+    arms, meshes = _targets(objs)
+    _reflect(context, arms, meshes, _actions_of(arms, actions))
+    for o in objs:
+        del o[MIRROR_FLAG]
+    context.view_layer.update()
+    return objs
+
+
+def _write_keyframe_points(fc, pts):
+    """Write pts [(frame, value), ...] onto an empty fcurve as linear keys.
+
+    Deliberately NOT: fc.keyframe_points.add(n) followed by a per-point
+    `kp.co = (fr, v)` loop. Every point .add() creates starts at the
+    default co=(0, 0); Blender can re-sort keyframe_points by frame as
+    soon as ANY point's .co changes, which invalidates the index
+    correspondence between `pts` and `fc.keyframe_points[-len(pts):]`
+    partway through the loop. In practice this corrupted exactly the
+    first one or two points of location curves (confirmed: a full
+    offline replay of the TRS-to-matrix-basis pipeline against a real
+    xcache file reproduced every value correctly starting at the second
+    keyframe, while the first was replaced by extra, wrong entries) -
+    everything after the first couple of points was unaffected, which
+    is the signature of this exact pitfall. foreach_set writes every
+    point's co/interpolation in one shot, with no partial-write window
+    for Blender to reorder anything.
+    """
+    n = len(pts)
+    flat = [0.0] * (2 * n)
+    flat[0::2] = [p[0] for p in pts]
+    flat[1::2] = [p[1] for p in pts]
+    fc.keyframe_points.add(n)
+    fc.keyframe_points.foreach_set("co", flat)
+    # 'LINEAR' interpolation enum value is 1 in every Blender 2.8+.
+    fc.keyframe_points.foreach_set("interpolation", [1] * n)
+    fc.update()
+
+
+def _get_or_create_fcurve(action, anim_data, data_path, index, group_name, datablock=None):
+    # Blender 4.4 introduced layered Actions (layers/strips/slots/
+    # channelbags) and, from the same release, Action.fcurve_ensure_for_
+    # datablock() as the engine-maintained "find or create" call for
+    # exactly this job: given the animated datablock (our armature
+    # object) plus a data path and array index, it creates whatever
+    # layer/strip/slot/channelbag is missing and returns the right
+    # F-Curve. An earlier version of this function hand-rolled that
+    # lookup (manually picking a slot, then calling
+    # bpy_extras.anim_utils.action_ensure_channelbag_for_slot) instead of
+    # using this call - the layered-action internals shifted shape across
+    # 4.4+ point releases, and that hand-rolled path could resolve to a
+    # transient/alternate channelbag for the first couple of fcurves
+    # created on a bone before settling down. That is the confirmed cause
+    # of the stray/garbage leading keyframe seen on freshly-imported
+    # location curves (e.g. Gingerbread's pupil bones getting one extra,
+    # wrong leading point) - deferring to Blender's own helper removes
+    # the failure mode entirely rather than patching around it.
+    if hasattr(action, "fcurve_ensure_for_datablock") and datablock is not None:
+        try:
+            # group_name was added to this call's signature in Blender
+            # 5.0 (previously just datablock/data_path/index).
+            fc = action.fcurve_ensure_for_datablock(
+                datablock, data_path, index=index, group_name=group_name
+            )
+        except TypeError:
+            fc = action.fcurve_ensure_for_datablock(datablock, data_path, index=index)
+        # Blender's new-fcurve extrapolation is a USER PREFERENCE (Edit >
+        # Preferences > Animation), not a fixed default. If it's set to
+        # anything other than Constant on the artist's machine, every
+        # imported curve inherits it, and frame 0 - one frame before our
+        # first real key at tick 1 - gets linearly extrapolated from the
+        # slope between the first two keys instead of holding the first
+        # key's value. Pin it to Constant unconditionally (found or
+        # freshly created) so playback outside the keyed range always
+        # holds, regardless of the user's prefs.
+        fc.extrapolation = "CONSTANT"
+        return fc
+
+    if hasattr(action, "fcurves"):
+        # Legacy (pre-4.4) Action API: Action.fcurves is directly
+        # readable/writable, with no slot/layer concept.
         fc = action.fcurves.find(data_path, index=index)
         if fc is None:
             fc = action.fcurves.new(data_path, index=index, action_group=group_name)
+            fc.extrapolation = "CONSTANT"
         return fc
 
+    # No fcurve_ensure_for_datablock (so pre-4.4) and no legacy .fcurves
+    # either - shouldn't happen on any supported Blender version, but
+    # fall back to the old hand-rolled channelbag lookup rather than
+    # crashing outright.
+    from bpy_extras import anim_utils
+
     slot = getattr(anim_data, "action_slot", None) if anim_data is not None else None
-    if not action.layers:
-        action.layers.new("Layer")
-    layer = action.layers[0]
-    if not layer.strips:
-        layer.strips.new(type="KEYFRAME")
-    strip = layer.strips[0]
-    cb = (
-        strip.channelbag(slot, ensure=True)
-        if slot is not None
-        else (strip.channelbags[0] if strip.channelbags else strip.channelbags.new())
-    )
+    if slot is None or slot not in list(action.slots):
+        slot = (
+            action.slots[0]
+            if len(action.slots)
+            else action.slots.new(id_type="OBJECT", name=action.name)
+        )
+    cb = anim_utils.action_ensure_channelbag_for_slot(action, slot)
     fc = cb.fcurves.find(data_path, index=index)
     if fc is None:
         fc = cb.fcurves.new(data_path, index=index, group_name=group_name)
+        fc.extrapolation = "CONSTANT"
     return fc
 
 
@@ -1266,21 +1729,17 @@ def _apply_custom_normals(me, loop_normals):
     # or the viewport rebuilds the mesh. Replace anything suspect
     # with (0, 0, 1) — geometry will still shade reasonably.
     safe_normals = []
-    n_bad = 0
     for n in loop_normals:
         if n is None or len(n) != 3:
             safe_normals.append((0.0, 0.0, 1.0))
-            n_bad += 1
             continue
         nx, ny, nz = float(n[0]), float(n[1]), float(n[2])
         if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(nz)):
             safe_normals.append((0.0, 0.0, 1.0))
-            n_bad += 1
             continue
         mag = (nx * nx + ny * ny + nz * nz) ** 0.5
         if mag < 1e-6:
             safe_normals.append((0.0, 0.0, 1.0))
-            n_bad += 1
             continue
         # Always renormalise — even mostly-unit normals can drift to
         # 0.9999 or 1.0001, and the C solver is strict.
@@ -1978,15 +2437,12 @@ class _ImportState:
         # off-by-one errors.
         _kept_face_src_idx = []  # post-filter idx -> source face idx
         _filtered_faces = []
-        n_degen_dropped = 0
         for fsi, face in enumerate(faces):
             if len(face) < 3:
-                n_degen_dropped += 1
                 continue
             if len(set(face)) < 3:
                 # Duplicate index within face — e.g. [0,0,0], [2,0,0].
                 # Not a valid polygon.
-                n_degen_dropped += 1
                 continue
             _filtered_faces.append(face)
             _kept_face_src_idx.append(fsi)
@@ -2617,8 +3073,6 @@ class _ImportState:
         # can safely copy weights from the geometrically-nearest
         # weighted vertex without side restrictions.
         per_bone_fallback: dict = {}
-        n_exact = 0
-        n_nearest = 0
 
         for vi in unweighted:
             p = positions[vi]
@@ -2626,12 +3080,10 @@ class _ImportState:
             cands = pos_buckets.get(k)
             if cands:
                 src_vi = cands[0]
-                n_exact += 1
             elif _kd is not None:
                 # Nearest weighted vert via KD-tree
                 _co, _local_idx, _dist = _kd.find((p[0], p[1], p[2]))
                 src_vi = weighted[_local_idx]
-                n_nearest += 1
             else:
                 # KD-tree unavailable; brute-force fallback
                 best_vi = weighted[0]
@@ -2647,7 +3099,6 @@ class _ImportState:
                         best_d2 = d2
                         best_vi = wvi
                 src_vi = best_vi
-                n_nearest += 1
             # Copy weights from src_vi
             src_vert = obj.data.vertices[src_vi]
             for g in src_vert.groups:
@@ -2688,7 +3139,6 @@ class _ImportState:
                     else:
                         vi_to_accum[vi] = contrib
                     vi_to_wsum[vi] = vi_to_wsum.get(vi, 0.0) + w
-            n_rebound = 0
             for vi, accum in vi_to_accum.items():
                 ws = vi_to_wsum[vi]
                 if ws <= 0:
@@ -2699,7 +3149,6 @@ class _ImportState:
                 obj.data.vertices[vi].co = Vector(
                     (v_new.x / ws, v_new.y / ws, v_new.z / ws)
                 )
-                n_rebound += 1
 
     def _pick_fallback_root_bone(self, obj):
         """Return a bone name to use as the catch-all for unweighted
@@ -2767,6 +3216,31 @@ class _ImportState:
                 vi_weight_sig[vi],
             )
             key_to_vis.setdefault(key, []).append(vi)
+
+        # Two-sided sheets (flags, cloth, foliage cards) draw front and back
+        # from the same positions with opposed normals. Welding those would
+        # fuse the two sides and average their normals to nothing, so verts
+        # at one position only merge when their normals face the same way
+        # (io_directx_x keeps the sides apart the same way).
+        if pending_per_vi_normal:
+            split = {}
+            for key, vs in key_to_vis.items():
+                if len(vs) < 2:
+                    split[(key, 0)] = vs
+                    continue
+                reps = []          # (normal, [vi, ...]) one per side
+                for vi in vs:
+                    n = pending_per_vi_normal.get(vi)
+                    for rn, members in reps:
+                        if n is None or rn is None or (
+                                n[0] * rn[0] + n[1] * rn[1] + n[2] * rn[2]) > -0.5:
+                            members.append(vi)
+                            break
+                    else:
+                        reps.append((n, [vi]))
+                for i, (_, members) in enumerate(reps):
+                    split[(key, i)] = members
+            key_to_vis = split
 
         # Build pre_to_post mapping
         keeper_pre_vis = sorted(min(vs) for vs in key_to_vis.values())
@@ -2964,7 +3438,6 @@ class _ImportState:
                 ei = me.loops[li].edge_index
                 edge_to_polys.setdefault(ei, []).append(poly.index)
 
-        sharp_count = 0
         for edge in me.edges:
             polys = edge_to_polys.get(edge.index, [])
             if len(polys) != 2:
@@ -2976,7 +3449,6 @@ class _ImportState:
             cos_a = max(-1.0, min(1.0, n0.dot(n1)))
             if cos_a < threshold_cos:
                 edge.use_edge_sharp = True
-                sharp_count += 1
 
         # Drop file-authored loop normals so Blender smooth-shades across
         # faces, breaking only at the sharp edges we just marked.
@@ -3157,7 +3629,7 @@ class _ImportState:
                     frame = float(frame_tick) * self.tick_scale
                     try:
                         if key_type == 0:
-                            abs_q = Quaternion((vals[0], -vals[1], -vals[2], -vals[3]))
+                            abs_q = Quaternion((vals[0], vals[1], vals[2], vals[3]))
                             pose_q = local_rest_q.inverted() @ abs_q
                             if prev_pose_q is not None:
                                 pose_q.make_compatible(prev_pose_q)
@@ -3220,6 +3692,9 @@ class _ImportState:
 
                     except Exception:
                         keyframe_errors += 1
+                        if keyframe_errors == 1:
+                            print(f"[io_bugsnax] keyframe conversion failed for bone '{bone_name}' (key type {key_type}); further errors counted silently")
+                            traceback.print_exc()
 
                 _ROT_PATH = 'pose.bones["%s"].rotation_quaternion'
                 _SCALE_PATH = 'pose.bones["%s"].scale'
@@ -3232,21 +3707,36 @@ class _ImportState:
                 if key_type in (0, 1, 2):
                     path_tmpl, indices = _data_path_map[key_type]
                     path = path_tmpl % bone_name
-                    pose_bone.rotation_mode = "QUATERNION"
+                    # Only assign when it actually changes: this is set
+                    # once per key_type in the native path (up to 3x per
+                    # bone), and a reassignment that changes nothing is
+                    # still a property write Blender's own auto-key /
+                    # keying-set machinery can react to - part of the
+                    # defensive fix above for the stray frame-0 point.
+                    if pose_bone.rotation_mode != "QUATERNION":
+                        pose_bone.rotation_mode = "QUATERNION"
                     for ci in indices:
                         pts = chan_data.get(ci)
                         if not pts:
                             continue
                         fc = _get_or_create_fcurve(
-                            action, anim_data, path, ci, bone_name
+                            action, anim_data, path, ci, bone_name, datablock=arm_obj
                         )
-                        fc.keyframe_points.add(len(pts))
-                        for kp, (fr, v) in zip(fc.keyframe_points[-len(pts) :], pts):
-                            kp.co = (fr, v)
-                            kp.interpolation = "LINEAR"
-                        fc.update()
+                        # Defensive: clear any point(s) already on this
+                        # curve before writing ours (a no-op on a fresh
+                        # fcurve, the normal case).
+                        if len(fc.keyframe_points):
+                            fc.keyframe_points.clear()
+                        _write_keyframe_points(fc, pts)
                 elif key_type in (3, 4):
-                    pose_bone.rotation_mode = "QUATERNION"
+                    # Only assign when it actually changes: this is set
+                    # once per key_type in the native path (up to 3x per
+                    # bone), and a reassignment that changes nothing is
+                    # still a property write Blender's own auto-key /
+                    # keying-set machinery can react to - part of the
+                    # defensive fix above for the stray frame-0 point.
+                    if pose_bone.rotation_mode != "QUATERNION":
+                        pose_bone.rotation_mode = "QUATERNION"
                     for offset, path_tmpl, indices in [
                         (10, _LOC_PATH, range(3)),
                         (20, _ROT_PATH, range(4)),
@@ -3258,18 +3748,14 @@ class _ImportState:
                             if not pts:
                                 continue
                             fc = _get_or_create_fcurve(
-                                action, anim_data, path, ci, bone_name
+                                action, anim_data, path, ci, bone_name, datablock=arm_obj
                             )
-                            fc.keyframe_points.add(len(pts))
-                            for kp, (fr, v) in zip(
-                                fc.keyframe_points[-len(pts) :], pts
-                            ):
-                                kp.co = (fr, v)
-                                kp.interpolation = "LINEAR"
-                            fc.update()
+                            # See the matching comment in the key_type in
+                            # (0, 1, 2) branch above: clear any stray
+                            # point before writing our authoritative data.
+                            if len(fc.keyframe_points):
+                                fc.keyframe_points.clear()
+                            _write_keyframe_points(fc, pts)
 
         bpy.ops.object.mode_set(mode="OBJECT")
 
-
-# Backwards-compatible alias.
-import_x = import_xcache

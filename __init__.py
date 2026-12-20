@@ -258,6 +258,24 @@ class ImportXcache(bpy.types.Operator, ImportHelper):
         description="Connect the diffuse texture's alpha channel to material alpha",
         default=True,
     )
+    match_directx_handedness: BoolProperty(
+        name="Match DirectX Importer",
+        description=(
+            "Reflect the model exactly like the DirectX .x importer does, so "
+            "the same asset faces the same way with the same left/right. "
+            "Export undoes this automatically"
+        ),
+        default=True,
+    )
+    rest_from_frame1: BoolProperty(
+        name="Rest From Animation Frame 1",
+        description=(
+            "Like the DirectX .x importer: unskinned bones (root, hips, ...) "
+            "get their rest pose from animation frame 1. The mesh and every "
+            "animated pose are unchanged; export restores the bind pose"
+        ),
+        default=True,
+    )
     split_submeshes: BoolProperty(
         name="Split Sub-Meshes",
         description="Split an xcache's internal multi-mesh structure into separate Blender objects",
@@ -299,6 +317,8 @@ class ImportXcache(bpy.types.Operator, ImportHelper):
         box.label(text="Geometry", icon="MESH_DATA")
         box.prop(self, "import_normals")
         box.prop(self, "import_uvs")
+        box.prop(self, "match_directx_handedness")
+        box.prop(self, "rest_from_frame1")
         box.prop(self, "split_submeshes")
         box.prop(self, "weld_duplicate_verts")
         box = layout.box()
@@ -474,7 +494,11 @@ _IMPORT_MENUS = (_menu_import_objcache, _menu_import_daecache, _menu_import_xcac
 _EXPORT_MENUS = (_menu_export_objcache, _menu_export_daecache, _menu_export_xcache)
 
 
+BUILD = "2026-12-20-r11 (side-aware weld for two-sided meshes)"
+
+
 def register():
+    print(f"[io_bugsnax] build {BUILD} loaded from {__file__}")
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     for fn in _IMPORT_MENUS:
