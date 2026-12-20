@@ -16,7 +16,7 @@ bl_info = {
     "name": "Bugsnax Cache (.objcache, .daecache, .xcache)",
     "author": "Saint Baron",
     "version": (1, 0, 2),
-    "blender": (3, 0, 0),
+    "blender": (4, 2, 0),
     "location": "File > Import/Export",
     "description": "Import and export Bugsnax .objcache, .daecache, and .xcache files",
     "category": "Import-Export",
